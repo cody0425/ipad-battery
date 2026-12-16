@@ -1,4 +1,4 @@
-"""唯讀查詢資推組平板。雲端明文僅寫入暫存目錄。"""
+"""同步資推組平板，選用主動清查。雲端明文僅寫入暫存目錄。"""
 from __future__ import annotations
 
 import argparse
@@ -100,7 +100,7 @@ class Jamf:
         except Exception:
             pass
 
-    def mobile_devices(self):
+    def member_ids(self):
         name = CFG["groupName"]
         path = "/JSSResource/mobiledevicegroups/name/" + urllib.parse.quote(name, safe="")
         group = self.get(path)["mobile_device_group"]
@@ -110,6 +110,10 @@ class Jamf:
         ids = [str(item["id"]) for item in members]
         if not all(re.fullmatch("[1-9][0-9]*", i) for i in ids):
             raise ValueError("群組含無效 ID")
+        return ids
+
+    def mobile_devices(self):
+        ids = self.member_ids()
         out = []
         for did in dict.fromkeys(ids):
             row = self.get(f"/api/v2/mobile-devices/{did}/detail")
@@ -361,6 +365,72 @@ def add_usage(devices, prev, path, now):
     return today.strftime("%Y-%m")
 
 
+def request_inventory(jamf, devs, prev, now):
+    mode = os.getenv("INVENTORY_MODE", "off")
+    target = os.getenv("TEST_DEVICE_ID", "").strip()
+    stamps = dict(prev.get("inventoryRequests", {}))
+    current = {str(d["mobileDeviceId"]): d for d in devs}
+    stamps = {k:v for k,v in stamps.items() if k in current}
+    if mode not in ("check", "single", "auto"):
+        return stamps
+    if mode == "single" and target not in current:
+        log("指定 ID 不在群組內，未發送")
+        return stamps
+    if mode == "check" and target and target not in current:
+        log("指定 ID 不在群組內，未檢查")
+        return stamps
+    counts = dict(近期=0, 冷卻=0, 等待中=0, 可送=0, 已受理=0, 略過=0)
+    for did, d in current.items():
+        if mode != "auto" and target and did != target:
+            continue
+        last = parse_time(stamps.get(did))
+        if last and now-last < dt.timedelta(hours=6):
+            counts["冷卻"] += 1
+            continue
+        gen = d["general"]
+        report = parse_time(gen.get("lastInventoryUpdateDate"))
+        if gen.get("managed") is False or not re.fullmatch("[1-9][0-9]*", did):
+            counts["略過"] += 1
+            continue
+        if mode == "auto" or (mode == "check" and not target):
+            if not report:
+                counts["略過"] += 1
+                continue
+            if now-report <= dt.timedelta(hours=3):
+                counts["近期"] += 1
+                continue
+        stage = "命令歷史"
+        try:
+            history = jamf.get(f"/JSSResource/mobiledevicehistory/id/{did}/subset/ManagementCommands")
+            pending = history["mobile_device_history"]["management_commands"]["pending"]
+            if not isinstance(pending, list):
+                raise ValueError()
+            if pending:
+                counts["等待中"] += 1
+                continue
+            counts["可送"] += 1
+            if mode == "check":
+                continue
+            stage = "重新確認群組"
+            if did not in jamf.member_ids():
+                counts["略過"] += 1
+                continue
+            stage = "更新資產"
+            stamps[did] = iso(dt.datetime.now(UTC))
+            jamf.post(f"/JSSResource/mobiledevicecommands/command/UpdateInventory/id/{did}",raw=True)
+            counts["已受理"] += 1
+        except urllib.error.HTTPError as exc:
+            if stage == "更新資產" and exc.code in (400,401,403,404,405):
+                stamps.pop(did,None)
+            log(f"::warning::{stage} HTTP {exc.code}，停止本輪主動清查")
+            break
+        except (OSError, ValueError, KeyError, TypeError):
+            log(f"::warning::{stage} 無法驗證，停止本輪主動清查")
+            break
+    log("主動清查",mode,counts)
+    return stamps
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prev", default=None)
@@ -381,7 +451,7 @@ def main():
         devs = jamf.login_and_fetch()
         if not devs:
             raise SystemExit("群組空白，請確認成員及權限")
-        last_cmd = parse_time(prev.get("inventoryCommandAt"))
+        requests = request_inventory(jamf, devs, prev, now)
     finally:
         jamf.logout()
 
@@ -398,7 +468,7 @@ def main():
         "summary": summarize(devices),
         "devices": devices,
         "alerted": notify(devices, prev, now),
-        "inventoryCommandAt": iso(last_cmd),
+        "inventoryRequests": requests,
     }
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out + ".tmp", "w", encoding="utf-8") as f:

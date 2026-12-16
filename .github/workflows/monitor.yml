@@ -1,7 +1,16 @@
-﻿name: 資推組 iPad 電量監控
+name: 資推組 iPad 電量監控
 on:
   workflow_dispatch:
     inputs:
+      inventory_mode:
+        description: 主動清查（check 只檢查，single 僅送指定一台，off 只同步）
+        type: choice
+        options: ['off', 'check', 'single']
+        default: 'off'
+      test_id:
+        description: 單台測試用 Jamf 行動裝置數字 ID（非管理 UUID）
+        type: string
+        required: false
       initialize_history:
         description: 首次部署且資料檔為 404 時允許建立新紀錄
         type: boolean
@@ -52,9 +61,11 @@ jobs:
             echo "HTTP $status，保留原站並停止"
             exit 1
           fi
-      - name: 只讀取資推組平板
+      - name: 同步資推組平板與檢查清查狀態
         env:
           JAMF_URL: ${{ secrets.JAMF_URL }}
+          INVENTORY_MODE: ${{ github.event_name == 'schedule' && (vars.AUTO_INVENTORY == '1' && 'auto' || 'off') || inputs.inventory_mode }}
+          TEST_DEVICE_ID: ${{ inputs.test_id }}
           JAMF_USER: ${{ secrets.JAMF_USER }}
           JAMF_PASSWORD: ${{ secrets.JAMF_PASSWORD }}
         run: |
