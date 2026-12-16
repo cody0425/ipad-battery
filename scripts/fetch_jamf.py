@@ -1,18 +1,4 @@
-"""從 Jamf Pro 抓全校 iPad 電量，算出需要追蹤的平板，輸出成監控後台用的 data.json。
-
-只用 Python 標準函式庫（GitHub Actions 不必安裝套件）。
-帳密只從環境變數讀取：
-  JAMF_URL               例：https://xxxx.jamfcloud.com
-  JAMF_USER / JAMF_PASSWORD              學校現有的 Jamf 管理帳號與密碼
-  JAMF_CLIENT_ID / JAMF_CLIENT_SECRET    （相容既有設定，選填）若兩種憑證都設定，程式優先使用用戶端
-  GCHAT_WEBHOOK          （選填）Google Chat 聊天室的 Webhook 網址，有新問題時推播
-  JAMF_SEND_UPDATE_INVENTORY=1           （選填）請所有平板立刻回報最新電量
-  JAMF_UPDATE_INTERVAL_MIN=30            （選填）上面的指令多久送一次，預設 30 分鐘
-
-學校名稱、分車規則、判斷門檻都在專案根目錄的 config.json，其他學校只要改那個檔。
-
-輸出的 data.json 只放「裝置名稱、電量、回報時間、機型」，不放序號、IP、UDID 等資訊。
-"""
+"""唯讀查詢資推組平板。雲端明文僅寫入暫存目錄。"""
 from __future__ import annotations
 
 import argparse
@@ -115,14 +101,31 @@ class Jamf:
             pass
 
     def mobile_devices(self):
-        out, page = [], 0
-        while True:
-            d = self.get(f"/api/v2/mobile-devices/detail?section=GENERAL&section=HARDWARE"
-                         f"&section=USER_AND_LOCATION&page={page}&page-size=200&sort=displayName%3Aasc")
-            out += d["results"]
-            if len(out) >= d["totalCount"] or not d["results"]:
-                return out
-            page += 1
+        name = CFG["groupName"]
+        path = "/JSSResource/mobiledevicegroups/name/" + urllib.parse.quote(name, safe="")
+        group = self.get(path)["mobile_device_group"]
+        members = group.get("mobile_devices")
+        if group.get("name") != name or not isinstance(members, list):
+            raise ValueError("群組名稱或成員格式不符，停止更新")
+        ids = [str(item["id"]) for item in members]
+        if not all(re.fullmatch("[1-9][0-9]*", i) for i in ids):
+            raise ValueError("群組含無效 ID")
+        out = []
+        for did in dict.fromkeys(ids):
+            row = self.get(f"/api/v2/mobile-devices/{did}/detail")
+            if str(row.get("mobileDeviceId", row.get("id"))) != did:
+                raise ValueError("回傳裝置不符，停止更新")
+            general = dict(row.get("general") or row)
+            for target, alt in (("displayName","name"),("lastInventoryUpdateDate","lastInventoryUpdateTimestamp"),("lastContactDate","lastContactTime")):
+                if not general.get(target):
+                    general[target] = general.get(alt) or row.get(alt)
+            hardware = row.get("hardware") or row.get("ios") or row
+            if "batteryLevel" not in hardware and "batteryLevel" not in row:
+                raise ValueError("無法辨識 Jamf 電量欄位")
+            out.append(dict(mobileDeviceId=did, general=general,
+                            hardware=dict(model=hardware.get("model") or row.get("model"),
+                                          batteryLevel=hardware.get("batteryLevel", row.get("batteryLevel")))))
+        return out
 
 
 def parse_time(s):
@@ -137,16 +140,6 @@ def parse_time(s):
 
 def iso(t):
     return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if t else None
-
-
-def classify(username: str, name: str):
-    for key in (username, name):
-        key = (key or "").upper()
-        for prefix, label, kind in CARTS:
-            if re.search(rf"(^|[-_]){re.escape(prefix)}[-_]", key):
-                m = re.search(r"-(\d+)\s*$", key)
-                return prefix, label, kind, (int(m.group(1)) if m else None)
-    return "OTHER", OTHER, "other", None
 
 
 def is_night(t: dt.datetime):
@@ -201,7 +194,7 @@ def build(devs, prev, now):
         did = str(x.get("mobileDeviceId"))
         name = g.get("displayName") or ""
         user = ul.get("username") or ""
-        cart, cart_label, kind, slot = classify(user, name)
+        cart, cart_label, kind, slot = "ALL", CFG["groupName"], "student", None
         bat = h.get("batteryLevel")
         rep = parse_time(g.get("lastInventoryUpdateDate"))
         contact = parse_time(g.get("lastContactDate"))
@@ -246,7 +239,7 @@ def build(devs, prev, now):
             trend = hist[-1][1] - hist[-2][1]
 
         out.append({
-            "id": did, "name": name, "user": user, "cart": cart, "cartLabel": cart_label,
+            "id": did, "name": name.strip() or f"iPad-{did}", "user": "", "cart": cart, "cartLabel": cart_label,
             "kind": kind, "slot": slot, "model": h.get("model") or "", "battery": bat,
             "reportedAt": iso(rep), "contactAt": iso(contact), "trend": trend,
             "flags": flags, "nightOf": night_of, "history": hist,
@@ -309,7 +302,7 @@ def notify(devices, prev, now):
         lines = [f"🔋 *平板電量警示*（{now.astimezone(TPE):%m/%d %H:%M}）本次列出 {len(batch)} 台需要檢查的平板："]
         for d in batch:
             tags = "、".join(reason[f] for f in d["flags"] if f in reason)
-            lines.append(f"• {d['cartLabel']} {d['slot'] or ''} 號（{d['name']}）{d['battery']}%｜{tags}")
+            lines.append(f"• {d['name']} {d['battery']}%｜{tags}")
         site = os.environ.get("SITE_URL")
         if site:
             lines.append(f"👉 監控後台：{site}")
@@ -340,58 +333,77 @@ def load_previous(path):
     return prev
 
 
+def add_usage(devices, prev, path, now):
+    """使用事件檔只收 Jamf ID 和實際 App 使用時間，保留當月及前 12 個月。"""
+    import csv
+    local = dt.timezone(dt.timedelta(hours=8))
+    today = now.astimezone(local).date()
+    first = today.replace(year=today.year-1, day=1).isoformat()
+    old = {str(d["id"]): d.get("usageDates", []) for d in prev.get("devices", [])}
+    days = {str(d["id"]): {day for day in old.get(str(d["id"]), []) if first <= day <= today.isoformat()} for d in devices}
+    if path:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = csv.DictReader(f)
+            if not {"mobileDeviceId", "usedAt"} <= set(rows.fieldnames or []):
+                raise ValueError("缺少 mobileDeviceId 或 usedAt")
+            for r in rows:
+                key = r["mobileDeviceId"].strip()
+                if key not in days:
+                    continue
+                stamp = dt.datetime.fromisoformat(r["usedAt"].strip().replace("Z", "+00:00"))
+                if stamp.tzinfo is None or stamp > now:
+                    raise ValueError(f"第 {rows.line_num} 列時間缺少時區或晚於現在")
+                day = stamp.astimezone(local).date().isoformat()
+                if day >= first:
+                    days[key].add(day)
+    for d in devices:
+        d["usageDates"] = sorted(days[str(d["id"])])
+    return today.strftime("%Y-%m")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--prev", default="prev.json")
+    ap.add_argument("--prev", default=None)
     ap.add_argument("--out", default="site/data.json")
     ap.add_argument("--config", default=None, help="預設是專案根目錄的 config.json")
+    ap.add_argument("--usage", help="實際 App 使用事件 CSV")
     a = ap.parse_args()
+    a.prev = a.prev or a.out
     load_config(a.config)
-    try:
-        prev = load_previous(a.prev)
-    except (OSError, ValueError, TypeError) as e:
-        raise SystemExit(f"無法使用上一輪資料，為保護紀錄已停止更新：{e}") from e
+    if CFG.get("groupName") != "資推組平板":
+        raise SystemExit("監控群組不符")
+    prev = load_previous(a.prev) if os.path.exists(a.prev) else {}
+    if prev and prev.get("groupName") != CFG["groupName"]:
+        raise SystemExit("歷史紀錄群組不符")
     now = dt.datetime.now(UTC)
     jamf = Jamf(os.environ["JAMF_URL"])
     try:
         devs = jamf.login_and_fetch()
+        if not devs:
+            raise SystemExit("群組空白，請確認成員及權限")
         last_cmd = parse_time(prev.get("inventoryCommandAt"))
-        interval = float(os.environ.get("JAMF_UPDATE_INTERVAL_MIN") or 30)
-        if os.environ.get("JAMF_SEND_UPDATE_INVENTORY") == "1":
-            # 「請平板回報」照設定的間隔送（預設 30 分鐘；排程每 30 分鐘跑一次，所以每次都會送）；
-            # 留 5 分鐘緩衝，避免排程時間些微提早造成整整跳過一輪
-            if last_cmd is None or (now - last_cmd).total_seconds() >= (interval - 5) * 60:
-                ids = ",".join(str(d["mobileDeviceId"]) for d in devs if (d.get("general") or {}).get("managed"))
-                try:
-                    jamf.post(f"/JSSResource/mobiledevicecommands/command/UpdateInventory/id/{ids}", raw=True)
-                    last_cmd = now
-                    log(f"已請 {ids.count(',') + 1} 台平板回報最新電量")
-                except urllib.error.HTTPError as e:
-                    log("送出更新電量指令失敗：", e.code)
-                except Exception as e:
-                    log("送出更新電量指令失敗：", type(e).__name__)
-            else:
-                log(f"距上次請平板回報不到 {interval:.0f} 分鐘，這次略過")
     finally:
         jamf.logout()
 
     devices = build(devs, prev, now)
     data = {
-        "generatedAt": iso(now),
+        "usageMonth": add_usage(devices, prev, a.usage, now),
+        "generatedAt": iso(now), "groupName": CFG["groupName"],
         "school": CFG.get("school", {}),
         "thresholds": {"low": LOW, "critical": CRITICAL, "nightFull": NIGHT_FULL, "staleHours": STALE_HOURS,
                        "nightStart": "%02d:%02d" % NIGHT_START, "nightEnd": "%02d:%02d" % NIGHT_END},
         "carts": [label for _, label, _ in CARTS] + [OTHER],
         # 詳情窗「到 Jamf 排查」按鈕用：只放主機網址（登入仍需網管自己輸入帳密），不放任何帳密
-        "jamfUrl": (CFG.get("jamfConsoleUrl") or os.environ.get("JAMF_URL") or "").rstrip("/"),
+        "jamfUrl": "",
         "summary": summarize(devices),
         "devices": devices,
         "alerted": notify(devices, prev, now),
         "inventoryCommandAt": iso(last_cmd),
     }
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    with open(a.out, "w", encoding="utf-8") as f:
+    with open(a.out + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(a.out + ".tmp", a.out)
     log("完成：", json.dumps(data["summary"], ensure_ascii=False))
 
 

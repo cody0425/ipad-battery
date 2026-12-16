@@ -1,3 +1,12 @@
+site/data.json
+*.env
+.env
+*.csv
+config.local.json
+prev.json
+__pycache__/
+*.html.tmp
+public/
 # 機密：Jamf 帳密與環境變數，絕對不能上傳
 jamf.txt
 jamf-client.txt
@@ -11,3 +20,8 @@ gas/.clasp.json
 gas/Secret.gs
 site/data.json
 promo/
+config.local.json
+usage*.csv
+site/data.json.tmp
+*.html.tmp
+/資推組電量快照.html

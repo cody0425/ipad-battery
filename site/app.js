@@ -45,19 +45,14 @@
     return new Date(iso).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
   }
   // 格號：名稱最後是「數字-數字」時（例：TEA-1-30）顯示 1-30，避免幾台都顯示成 30 分不出來
-  const slotNo = (d) => {
-    if (d.slot == null) return '—';
-    const m = /(?:^|[-_])(\d+)[-_](\d+)$/.exec(d.name || '');
-    return m && Number(m[2]) === d.slot ? `${Number(m[1])}-${String(d.slot).padStart(2, '0')}` : String(d.slot).padStart(2, '0');
-  };
-  const where = (d) => d.kind === 'other' ? d.name : `${d.cartLabel}${d.slot != null ? ` ${slotNo(d)} 號` : ''}`;
+  const where = (d) => d.name;
   const doneKey = (d) => `${d.id}@${d.reportedAt}`;
   const isDone = (d) => !!done[doneKey(d)];
   // 待檢查卡片：電量還夠、只是半夜沒充飽的，改用紫色（跟「半夜沒充飽」標籤同色），避免綠色被誤會成沒問題
   const todoColor = (d) => (color(d) === 'var(--ok)' && d.flags.includes('night') ? 'var(--night)' : color(d));
   const batt = (d, c = color(d)) => `<span class="batt" style="--c:${c};--p:${d.battery ?? 0}"><span>${d.battery ?? '?'}%</span></span>`;
   // 失聯＝連 Jamf 都超過門檻沒聯絡；其餘「過期」的平板有連線，只是電量清單沒交回來
-  const isOffline = (d) => d.flags.includes('stale') && (!d.contactAt || Date.parse(data.generatedAt) - Date.parse(d.contactAt) > data.thresholds.staleHours * 3600e3);
+  const isOffline = (d) => d.flags.includes('stale') && (!!d.contactAt && Date.parse(data.generatedAt) - Date.parse(d.contactAt) > data.thresholds.staleHours * 3600e3);
   const flagText = (d, f) => (f === 'stale' && isOffline(d) ? '失聯' : FLAG[f].t);
   const tags = (d) => d.flags.filter((f) => FLAG[f]).map((f) => `<span class="tag" style="--t:${FLAG[f].c}">${flagText(d, f)}</span>`).join('');
 
@@ -88,12 +83,30 @@
     scrollTimer = setTimeout(() => { try { sessionStorage.setItem(SCROLL_KEY, String(Math.round(window.scrollY))); } catch { /* 略過 */ } }, 150);
   }, { passive: true });
 
+  let viewPass = '';
+  const unlock = envelope => vault('open', envelope, viewPass);
+  $('#unlockForm').onsubmit = async e => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button');
+    btn.disabled = true;
+    viewPass = $('#viewPass').value;
+    $('#viewPass').value = '';
+    if (await fetchData()) {
+      e.target.hidden = true;
+      $('main').hidden = false;
+    } else {
+      viewPass = '';
+      $('#unlockError').textContent = '解鎖失敗，請核對查看密碼及網站部署狀態。';
+    }
+    btn.disabled = false;
+  };
+
   async function fetchData() {
     const st = $('#status');
     try {
       const res = await fetch(`data.json?t=${Date.now()}`, { cache: 'no-store' });
       if (!res.ok) throw new Error(res.status);
-      data = await res.json();
+      data = await unlock(await res.json());
       dataReadFailed = false;
       // 清掉已經不存在的打勾紀錄（平板回報新電量後，舊的勾自動失效）
       const valid = new Set(data.devices.map(doneKey));
@@ -105,7 +118,7 @@
     } catch (e) {
       dataReadFailed = true;
       st.className = 'status error';
-      $('#statusText').textContent = data ? '讀取資料失敗，目前顯示上次資料，稍後會自動再試' : '讀取資料失敗，稍後會自動再試';
+      $('#statusText').textContent = data ? '更新失敗，保留上次資料。請確認網站連線' : '請確認密碼或網站連線';
       return false;
     }
   }
@@ -139,11 +152,11 @@
     const s = data.summary, th = data.thresholds;
     const lowAll = data.devices.filter((d) => d.battery != null && d.battery < data.thresholds.low && !d.flags.includes('stale')).length;
     const tiles = [
-      { n: s.needCheck, l: '學生機要檢查', sub: '充電車上電量有狀況', c: 'var(--brand)', go: '#todo' },
-      { n: data.devices.filter((d) => d.kind === 'student' && d.flags.includes('critical') && !d.flags.includes('stale')).length, l: `學生機低於 ${th.critical}%`, sub: '最優先處理', c: 'var(--crit)', go: '#todo' },
+      { n: s.needCheck, l: '待檢查裝置', sub: '電量有狀況', c: 'var(--brand)', go: '#todo' },
+      { n: data.devices.filter((d) => d.kind === 'student' && d.flags.includes('critical') && !d.flags.includes('stale')).length, l: `近期回報低於 ${th.critical}%`, sub: '最優先處理', c: 'var(--crit)', go: '#todo' },
       { n: data.devices.filter((d) => d.flags.includes('night')).length, l: '半夜沒充飽', sub: `${nightRange()} 回報不到 ${th.nightFull}%`, c: 'var(--night)', go: '#todo' },
-      { n: lowAll, l: `全校低於 ${th.low}%`, sub: `含老師機・共 ${s.total} 台`, c: 'var(--low)', go: '#carts' },
-      { n: s.stale, l: `${staleDays()} 天以上沒更新電量`, sub: `失聯 ${data.devices.filter(isOffline).length} 台・有連線 ${s.stale - data.devices.filter(isOffline).length} 台`, c: 'var(--stale)', go: '#staleList' },
+      { n: lowAll, l: `中心低於 ${th.low}%`, sub: `共 ${s.total} 台`, c: 'var(--low)', go: '#carts' },
+      { n: s.stale, l: `${staleDays()} 天以上沒更新電量`, sub: `失聯 ${data.devices.filter(isOffline).length} 台・其他 ${s.stale - data.devices.filter(isOffline).length} 台`, c: 'var(--stale)', go: '#staleList' },
     ];
     $('#tiles').innerHTML = tiles.map((t, i) => `<button class="tile" data-go="${t.go}" style="--c:${t.c}"><div class="num">${t.n}</div><div class="lbl">${t.l}</div><small>${t.sub}</small></button>`).join('');
     $('#tiles').querySelectorAll('.tile').forEach((b) => b.addEventListener('click', () => document.querySelector(b.dataset.go).scrollIntoView({ behavior: 'smooth', block: 'start' })));
@@ -187,7 +200,7 @@
       const unknown = list.filter((d) => d.battery == null && !d.flags.includes('stale')).length;
       const overdue = list.filter((d) => overdueTier(d)).length;
       const teachersOnly = list.every((d) => d.kind === 'teacher');
-      return `<div class="cart pixel-cart ${teachersOnly ? 'teacher-cart' : ''}"><div class="cart-head pixel-cart-head"><div><span class="pixel-caption">充電車</span><h3>${esc(k)}</h3></div>
+      return `<div class="cart pixel-cart ${teachersOnly ? 'teacher-cart' : ''}"><div class="cart-head pixel-cart-head"><div><h3>${esc(k)}</h3></div>
         <span class="sum">${list.length} 台${bad ? `・<b>${bad} 台要注意</b>` : (stale || unknown ? '' : '・正常')}${stale ? `・${stale} 台電量過期` : ''}${overdue ? `・<b class="sum-overdue">${overdue} 台逾 1 個月</b>` : ''}${unknown ? `・${unknown} 台電量未知` : ''}</span></div>
         <div class="slots">${list.map((d) => {
           const old = d.flags.includes('stale');
@@ -200,12 +213,12 @@
           const severity = old ? 'old' : unknown ? 'missing' : d.flags.includes('critical') ? 'critical' : d.flags.includes('low') ? 'low' : warning ? 'review' : 'normal';
           const secondary = !old ? `${d.flags.includes('night') ? '夜' : ''}${d.flags.includes('persist') ? '續' : ''}` : '';
           const stateText = {old: tier ? tier.short : isOffline(d) ? '失聯' : '沒更新', missing: '未知', critical: '危險', low: '偏低', review: '待查', normal: ''}[severity];
-          const label = `${where(d)}，${d.name}，電量${unknown ? '未知' : `${d.battery}%`}，${status}，${ago(d.reportedAt)}回報，點擊查看詳情`;
+          const label = `${where(d)}，電量${unknown ? '未知' : `${d.battery}%`}，${status}，${ago(d.reportedAt)}回報，點擊查看詳情`;
           // 要留意的格子下面直接放 Jamf 按鈕；正常的格子保持乾淨（點開詳情一樣能跳 Jamf）
           const url = old || unknown || warning ? jamfUrlOf(d) : '';
           return `<div class="slot-cell"><button class="slot ${tier ? tier.cls : ''} status-${severity} ${old ? 'stale' : ''} ${unknown ? 'unknown' : ''} ${warning ? 'flag' : ''} ${secondary ? 'has-secondary' : ''}"
             style="--c:${color(d)};--p:${Math.max(0, Math.min(100, Number(d.battery) || 0))};--o:${d.flags.includes('night') || d.flags.includes('persist') ? 'var(--night)' : color(d)}" data-id="${esc(d.id)}" type="button" title="${esc(label)}" aria-label="${esc(label)}">
-            <span class="slot-top"><span class="n">${slotNo(d)}</span><span class="slot-state" aria-hidden="true">${secondary || (old || unknown ? '?' : warning ? '!' : '·')}</span></span>
+            <span class="slot-top"><span class="n">${esc(d.name)}</span><span class="slot-state" aria-hidden="true">${secondary || (old || unknown ? '?' : warning ? '!' : '·')}</span></span>
             <span class="v">${unknown ? '—' : d.battery}<small>${unknown ? '' : '%'}</small></span>
             ${stateText ? `<span class="slot-status" aria-hidden="true">${stateText}</span>` : ''}
             <span class="pixel-meter" aria-hidden="true"><span class="pixel-meter-fill"></span></span>
@@ -217,7 +230,7 @@
   // 沒消息越久顏色越醒目：超過 30 天橘色、超過 60 天紅色（顏色之外也有文字標籤）
   const AGE_TIERS = [{ days: 60, cls: 'age-long', t: '超過 2 個月', short: '逾2月' }, { days: 30, cls: 'age-month', t: '超過 1 個月', short: '逾1月' }];
   const daysSince = (iso) => (iso ? (Date.parse(data.generatedAt) - Date.parse(iso)) / 864e5 : Infinity);
-  const ageTier = (iso) => AGE_TIERS.find((x) => daysSince(iso) > x.days);
+  const ageTier = (iso) => iso && AGE_TIERS.find((x) => daysSince(iso) > x.days);
   // 失聯的看最後連線時間；有連線的看電量資料時間（跟下方兩區清單同一套）
   const overdueTier = (d) => (d.flags.includes('stale') ? ageTier(isOffline(d) ? d.contactAt : d.reportedAt) : undefined);
 
@@ -227,7 +240,8 @@
     return `<div class="stale-item ${tier ? tier.cls : ''}"><button class="stale-open" data-id="${esc(d.id)}" type="button" title="${esc(d.name)}：查看詳情"><b>${esc(title)}<span>${d.battery ?? '?'}%</span></b><small>${timeText}</small>${tier ? `<em>⚠ ${tier.t}</em>` : ''}</button>${url
       ? `<a class="stale-jamf" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="到 Jamf 排查這台（另開分頁）" aria-label="到 Jamf 排查 ${esc(where(d))}（另開分頁）"><span aria-hidden="true">🔧</span>Jamf</a>` : ''}</div>`;
   }
-  const shortNo = (d) => (d.kind === 'other' ? d.name : `${slotNo(d)} 號`);
+  const shortNo = where;
+
   const contactText = (d) => (d.contactAt ? `${ago(d.contactAt)}連線` : '從未連線');
 
   // 超過 1 個月沒連線的另外拉到最上面，最久的排前面
@@ -257,7 +271,7 @@
     renderStaleList('#staleList', isOffline, '失聯', (d) => d.contactAt, contactText,
       `全部平板 ${staleDays()} 天內都有跟 Jamf 聯絡 👍`);
     renderStaleList('#idleList', (d) => d.flags.includes('stale') && !isOffline(d), '沒更新', (d) => d.reportedAt,
-      (d) => (d.reportedAt ? `電量是${ago(d.reportedAt)}的` : '沒有電量紀錄'), '有連線的平板，電量都有更新 👍');
+      (d) => (d.reportedAt ? `電量是${ago(d.reportedAt)}的` : '沒有電量紀錄'), '沒有其他電量過期的平板');
   }
 
   function chart(hist) {
@@ -322,7 +336,28 @@
     $('#detail').showModal();
   }
 
+  function renderUsage() {
+    const menu = $('#usageMonth'), last = menu.value;
+    const [y,m] = data.usageMonth.split('-').map(Number);
+    const months = Array.from({length:13}, (_,i) =>
+      new Date(Date.UTC(y,m-1-i,1)).toISOString().slice(0,7));
+    menu.innerHTML = months.map(v => '<option>'+v+'</option>').join('');
+    if (months.includes(last)) menu.value = last;
+    menu.onchange = () => {
+      $('#usageRows').innerHTML = [...data.devices].sort((a,b)=>a.name.localeCompare(b.name)).map(d => {
+        const days = (d.usageDates || []).filter(v=>v.startsWith(menu.value+'-')).map(v=>v.slice(-2));
+        return '<tr><td>'+esc(d.name)+'</td><td>'+(days.length ? days.length+' 天':'尚無資料')+
+          '</td><td>'+esc(days.join('、') || '—')+'</td></tr>';
+      }).join('');
+    };
+    menu.onchange();
+  }
+
   function render() {
+    data.carts = [data.groupName];
+    for (const d of data.devices) { d.cartLabel = data.groupName; d.slot = null; }
+    data.devices.sort((a,b)=>a.name.localeCompare(b.name,'zh-TW',{numeric:true}));
+    renderUsage();
     applyConfig(); renderStatus(); renderTiles(); renderTodo(); renderCarts(); renderStale();
   }
 
@@ -378,7 +413,7 @@
       <span><i class="ps-crit"></i>低於 ${th.critical}%</span><span><i class="ps-stale"></i>${staleDays()} 天以上沒更新電量</span>
       <span class="ps-key">粗框＋□＝要檢查　危＝低於 ${th.critical}%　低＝低於 ${th.low}%　夜＝半夜沒充飽　續＝連續低電量　久＝電量很久沒更新</span></div>`;
     const rows = todo.map((d) => `<tr>
-      <td class="ps-where">${esc(d.cartLabel)}<b>${slotNo(d)} 號</b></td>
+      <td class="ps-where"><b>${esc(d.name)}</b></td>
       <td class="ps-num">${d.battery ?? '?'}%</td>
       <td>${d.flags.filter((f) => FLAG[f] && f !== 'stale').map((f) => FLAG[f].t).join('、')}</td>
       <td class="ps-small">${esc(d.name)}<br>${when(d.reportedAt)} 回報</td>
@@ -393,20 +428,20 @@
         else if ((d.battery ?? 0) < th.low) cls = 'low';
         else cls = 'ok';
         if (isProblem(d)) cls += ' flag';
-        return `<div class="ps-slot ${cls}"><span class="n">${slotNo(d)}</span><span class="v">${d.battery ?? '?'}%</span><span class="m">${marks(d) || '&nbsp;'}</span>${isProblem(d) ? '<span class="box">□</span>' : ''}</div>`;
+        return `<div class="ps-slot ${cls}"><span class="n">${esc(d.name)}</span><span class="v">${d.battery ?? '?'}%</span><span class="m">${marks(d) || '&nbsp;'}</span>${isProblem(d) ? '<span class="box">□</span>' : ''}</div>`;
       }).join('');
       return `<section class="ps-cart"><h3>${esc(label)}<small>${list.length} 台${bad ? `・要檢查 ${bad} 台` : (stale ? '' : '・正常')}${stale ? `・電量過期 ${stale} 台` : ''}</small></h3><div class="ps-grid">${cells}</div></section>`;
     }).join('');
     const staleCount = data.devices.filter((d) => d.kind === 'student' && d.flags.includes('stale')).length;
     const offlineCount = data.devices.filter((d) => d.kind === 'student' && isOffline(d)).length;
     $('#printSheet').innerHTML = `
-      <header class="ps-head"><h1>🔌 iPad 充電車巡車單</h1>
-        <p>${esc(school)}・資料時間 ${when(data.generatedAt)}・列印時間 ${now}・學生機要檢查 ${todo.length} 台</p></header>
+      <header class="ps-head"><h1>🔌 iPad 檢查單</h1>
+        <p>${esc(school)}・資料時間 ${when(data.generatedAt)}・列印時間 ${now}・待檢查裝置 ${todo.length} 台</p></header>
       ${legend}
       <h2>一、今天要去檢查的平板（${todo.length} 台）</h2>
       ${todo.length ? `<table class="ps-table"><thead><tr><th>車／號碼</th><th>電量</th><th>問題</th><th>裝置名稱／回報時間</th><th>現場檢查結果</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="ps-empty">目前沒有需要檢查的平板 🎉</p>'}
-      ${staleCount ? `<p class="ps-note">另有 ${staleCount} 台學生機 ${staleDays()} 天以上沒更新電量（失聯 ${offlineCount} 台、有連線 ${staleCount - offlineCount} 台），格子圖中以「久」與虛線框標示，可以順便確認。</p>` : ''}
-      <h2 class="ps-break">二、各充電車格子圖（號碼＝平板編號）</h2>
+      ${staleCount ? `<p class="ps-note">另有 ${staleCount} 台學生機 ${staleDays()} 天以上沒更新電量（失聯 ${offlineCount} 台、其他 ${staleCount - offlineCount} 台），格子圖中以「久」與虛線框標示，可以順便確認。</p>` : ''}
+      <h2 class="ps-break">二、全部裝置電量</h2>
       ${legend}
       <div class="ps-carts">${carts}</div>
       <p class="ps-foot">印出後電量仍會變動，以現場平板右上角的電量為準；修好的平板當晚充飽後，網頁上的標記會自動消失。</p>`;
@@ -487,10 +522,9 @@
     }
   }
 
-  fetchData();
   checkVersion();
-  setInterval(fetchData, REFRESH_MS);
+  setInterval(() => { if (viewPass) fetchData(); }, REFRESH_MS);
   setInterval(checkVersion, REFRESH_MS);
   setInterval(() => data && renderStatus(), 60 * 1000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { fetchData(); checkVersion(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && viewPass) { fetchData(); checkVersion(); } });
 })();

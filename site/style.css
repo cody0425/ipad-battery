@@ -1,3 +1,8 @@
+#usage table {width:100%;border-collapse:collapse;text-align:left}
+#usage th,#usage td {padding:10px 5px;border-bottom:1px solid #8899aa44}
+#usage td:nth-child(2){white-space:nowrap;color:#146c63;font-weight:700}
+#usage select {padding:6px;border-radius:6px;font:inherit}
+#usage p {font-size:14px;line-height:1.6}
 :root {
   --bg: #f6f4ef;
   --card: #ffffff;
@@ -388,3 +393,8 @@ main { padding: clamp(16px, 2vw, 28px) 0 40px; display: grid; gap: clamp(16px, 2
   .update-bar span { flex-basis: 100%; }
   .update-bar button { flex: 1; }
 }
+
+#carts .slots {grid-template-columns:repeat(auto-fit,minmax(min(154px,100%),1fr));}
+#carts .slot {height:auto;min-height:110px;aspect-ratio:auto}
+#carts .slot .n {white-space:normal;overflow-wrap:anywhere;font-size:14px}
+@media print { .ps-cart .ps-grid {grid-template-columns:repeat(5,1fr)} .ps-cart .ps-slot .n {font-size:9pt;overflow-wrap:anywhere} }
